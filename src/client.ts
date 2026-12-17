@@ -1,5 +1,6 @@
 import { GoMusicDlConfig, DEFAULT_SOURCES, normalizeBaseUrl, rootBaseUrl, isApiBackend } from './config'
 import { classifyLyricFormat, collapseKaraokeToLines } from './lyrics-format'
+import { getGmdCookieHeader, clearCachedSession } from './gmd-auth'
 
 export interface GoSong {
   id: string
@@ -88,8 +89,38 @@ export function parseSongCards(html: string): GoSong[] {
 }
 
 /**
- * 发起请求并返回文本。集中处理网络错误与 HTTP 错误，给出可读的报错，
- * 这样上层（router）包成 500 时，前端能拿到真实原因而不是笼统的 "HTTP 500"。
+ * 401 文案口径（与前端常量 UPSTREAM_AUTH_HINT 配套，但视角不同）：
+ * 此处是「插件后端链路」——已配置管理员账号时插件会自动登录并携带会话（gmd-auth），
+ * 走到该文案说明重登后仍被拒，需要用户检查凭据或上游开关。
+ */
+const UPSTREAM_AUTH_REQUIRED =
+  'go-music-dl 已开启登录鉴权：请在插件设置→账号登录填写管理员账号，或在上游关闭登录'
+
+async function doFetchText(
+  url: string,
+  timeoutMs: number,
+  extraHeaders: Record<string, string>,
+): Promise<any> {
+  try {
+    return await fetch(url, {
+      headers: {
+        'X-Requested-With': 'XMLHttpRequest',
+        'X-Fetch-Timeout-Ms': String(Math.min(30000, Math.max(100, timeoutMs))),
+        ...extraHeaders,
+      },
+    })
+  } catch (e: any) {
+    throw new Error('无法连接 go-music-dl: ' + (e?.message || String(e)))
+  }
+}
+
+/**
+ * 带鉴权的底层请求：返回上游状态码与原文，HTTP 错误状态不抛错（由调用方决定语义）。
+ * 鉴权（issue #8）：上游开启全站登录（requireAuth=true）后，业务接口同样被
+ * siteAccessRequired 拦截。已配置管理员凭据时经 getGmdCookieHeader 自动携带
+ * music_dl_session；401 表示会话失效（上游重启换密钥/被登出/提前过期），
+ * 清缓存强制重登一次后重试。未配置凭据时行为与免鉴权部署完全一致。
+ * api 后端无站点级鉴权，不附加 Cookie。
  *
  * timeoutMs 经宿主内部头 X-Fetch-Timeout-Ms 下发（宿主 clamp 到 [100ms, 30s]，
  * 头本身不会转发给 go-music-dl）。上游 go-music-dl 的多源搜索对单源无超时
@@ -97,36 +128,58 @@ export function parseSongCards(html: string): GoSong[] {
  * 默认 25s 留出响应处理余量（网关默认 30s），严格预算链路（topone 6s /
  * 宿主 fallback 5s / 歌词 15s）由调用方传更小的值。
  */
-async function fetchText(url: string, timeoutMs = 25000): Promise<string> {
-  let res: any
-  try {
-    res = await fetch(url, {
-      headers: {
-        'X-Requested-With': 'XMLHttpRequest',
-        'X-Fetch-Timeout-Ms': String(Math.min(30000, Math.max(100, timeoutMs))),
-      },
-    })
-  } catch (e: any) {
-    throw new Error('无法连接 go-music-dl: ' + (e?.message || String(e)))
+export async function fetchUpstreamResponse(
+  config: GoMusicDlConfig,
+  url: string,
+  timeoutMs = 25000,
+): Promise<{ status: number; text: string }> {
+  // 首次登录失败不阻断请求：登录端点失败≠业务端点失败（上游可能未开鉴权），
+  // 先按无 Cookie 直连；若确实 401，再把登录失败原因带出，区分「没填账号」与「填错凭据」。
+  let cookieHeader: Record<string, string> = {}
+  let loginError: Error | null = null
+  if (!isApiBackend(config)) {
+    try {
+      cookieHeader = await getGmdCookieHeader(config)
+    } catch (e: any) {
+      loginError = e
+    }
   }
-  if (!res.ok) {
+  let res = await doFetchText(url, timeoutMs, cookieHeader)
+  if (res.status === 401) {
+    if (!cookieHeader.Cookie) {
+      if (loginError) {
+        throw new Error(`go-music-dl 管理员自动登录失败：${loginError.message || String(loginError)}`)
+      }
+      throw new Error(UPSTREAM_AUTH_REQUIRED)
+    }
+    await clearCachedSession()
+    cookieHeader = await getGmdCookieHeader(config, true)
+    res = await doFetchText(url, timeoutMs, cookieHeader)
     if (res.status === 401) {
-      // 401 文案口径（与前端常量 UPSTREAM_AUTH_HINT 配套，但视角不同）：
-      // 此处是「插件后端链路」——填写 gmd 管理员账号可自动登录修复（gmd-auth）。
-      throw new Error(
-        'go-music-dl 已开启登录鉴权：请在插件设置→账号登录填写管理员账号，或在上游关闭登录',
-      )
+      throw new Error(UPSTREAM_AUTH_REQUIRED)
     }
-    if (res.status === 404) {
-      throw new Error(
-        '上游接口不存在 (404)：请检查服务地址、Base Path 与「后端类型」是否匹配' +
-          '（gmd 默认挂载 /music，--base-path 改过需同步填写；go-music-api 的 /api/v1/* 在根路径下）。' +
-          '也可能是该端点在此上游版本中不存在。',
-      )
-    }
-    throw new Error(`go-music-dl 请求失败: HTTP ${res.status}`)
   }
-  return await res.text()
+  const text = await res.text()
+  return { status: Number(res.status) || 0, text }
+}
+
+/**
+ * 发起请求并返回文本。集中处理网络错误与 HTTP 错误，给出可读的报错，
+ * 这样上层（router）包成 500 时，前端能拿到真实原因而不是笼统的 "HTTP 500"。
+ */
+async function fetchText(config: GoMusicDlConfig, url: string, timeoutMs = 25000): Promise<string> {
+  const { status, text } = await fetchUpstreamResponse(config, url, timeoutMs)
+  if (status === 404) {
+    throw new Error(
+      '上游接口不存在 (404)：请检查服务地址、Base Path 与「后端类型」是否匹配' +
+        '（gmd 默认挂载 /music，--base-path 改过需同步填写；go-music-api 的 /api/v1/* 在根路径下）。' +
+        '也可能是该端点在此上游版本中不存在。',
+    )
+  }
+  if (status < 200 || status >= 300) {
+    throw new Error(`go-music-dl 请求失败: HTTP ${status}`)
+  }
+  return text
 }
 
 /**
@@ -181,7 +234,7 @@ async function fetchApiJson(
   // go-music-api 的 /api/v1/* 在根路径下，不能拼 --base-path 网页前缀
   const base = rootBaseUrl(config.baseUrl)
   const url = `${base}/api/v1${path}`
-  const text = await fetchText(url, timeoutMs)
+  const text = await fetchText(config, url, timeoutMs)
   let payload: any
   try {
     payload = JSON.parse(text)
@@ -305,7 +358,7 @@ async function fetchSearchHtml(
     params.push(`sources=${encodeURIComponent(s)}`)
   }
   const url = `${base}/search?${params.join('&')}`
-  return fetchText(url, timeoutMs)
+  return fetchText(config, url, timeoutMs)
 }
 
 // 常见衍生版本修饰词
@@ -641,7 +694,7 @@ export async function fetchLyricRaw(
     // auto：保留上游 karaoke 多时间戳逐字格式（line 会把逐字信息折叠丢失）
     `&format=auto`
   try {
-    return await fetchText(url, timeoutMs)
+    return await fetchText(config, url, timeoutMs)
   } catch {
     return ''
   }
@@ -682,7 +735,7 @@ export async function fetchCollectionSongsPage(
     `?id=${encodeURIComponent(collection.id)}` +
     `&source=${encodeURIComponent(collection.source)}` +
     `&page=${page}`
-  return fetchText(url, timeoutMs)
+  return fetchText(config, url, timeoutMs)
 }
 
 /**
@@ -796,7 +849,7 @@ export async function fetchTopLists(
   const base = normalizeBaseUrl(config.baseUrl, config.basePath)
   const list = resolveSources(config, sources)
   const params = list.map((s) => `sources=${encodeURIComponent(s)}`).join('&')
-  const html = await fetchText(`${base}/toplists?${params}`, timeoutMs)
+  const html = await fetchText(config, `${base}/toplists?${params}`, timeoutMs)
   return parseTopListCards(html)
 }
 
@@ -814,7 +867,7 @@ export async function fetchTopListSongs(
     `?source=${encodeURIComponent(topList.source)}` +
     `&toplist_id=${encodeURIComponent(topList.id)}` +
     `&page_size=500`
-  const html = await fetchText(url, timeoutMs)
+  const html = await fetchText(config, url, timeoutMs)
   const pagination = parsePagination(html)
   if (pagination.inferred && pagination.totalPages > 1) {
     // 极端大榜（>500 首）仍会被上游截断：只提示，不自动翻页——每次请求都会让
@@ -863,6 +916,7 @@ export async function fetchDownloadRecords(
   }
   // 首页先拿 total_pages，剩余页并行（单页失败跳过——记录是增强信息）
   const first = await requestJsonAny(
+    config,
     `${base}/api/downloads/records?page=1&page_size=100`,
     timeoutMs,
   )
@@ -872,6 +926,7 @@ export async function fetchDownloadRecords(
     const rest = await Promise.all(
       Array.from({ length: totalPages - 1 }, (_, i) =>
         requestJsonAny(
+          config,
           `${base}/api/downloads/records?page=${i + 2}&page_size=100`,
           timeoutMs,
         ).catch(() => null),
@@ -883,8 +938,12 @@ export async function fetchDownloadRecords(
 }
 
 /** GET JSON（下载记录等轻量接口；错误静默抛出，由调用方决定降级） */
-async function requestJsonAny(url: string, timeoutMs: number): Promise<any> {
-  const text = await fetchText(url, timeoutMs)
+async function requestJsonAny(
+  config: GoMusicDlConfig,
+  url: string,
+  timeoutMs: number,
+): Promise<any> {
+  const text = await fetchText(config, url, timeoutMs)
   return JSON.parse(text)
 }
 

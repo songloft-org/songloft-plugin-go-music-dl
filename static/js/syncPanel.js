@@ -9,7 +9,7 @@ import { escapeHtml, showSnackbar } from './util.js'
 import {
   API,
   normalizeBaseUrl,
-  gmdFetch,
+  gmdFetchSmart,
   friendlyError,
   buildCoverUrl,
   UPSTREAM_AUTH_HINT,
@@ -155,8 +155,7 @@ async function loadPanel() {
       remote = Array.isArray(r.items) ? r.items : []
     } else {
       const qs = sources.map(encodeURIComponent).join('&sources=')
-      const url = `${base()}/user_playlists?sources=${qs}`
-      const res = await gmdFetch(url, { headers: { 'X-Requested-With': 'XMLHttpRequest' } })
+      const res = await gmdFetchSmart('/user_playlists', `sources=${qs}`)
       if (res.status === 401) {
         listEl.innerHTML = `<div class="empty-state">${UPSTREAM_AUTH_HINT}</div>`
         updateRunBtn()

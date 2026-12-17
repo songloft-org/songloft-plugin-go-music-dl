@@ -5,7 +5,7 @@ import {
   parseQuery,
 } from '@songloft/plugin-sdk'
 import type { HTTPRequest, SearchResultItem } from '@songloft/plugin-sdk'
-import { getConfig, saveConfig, normalizeConfig, GoMusicDlConfig, hotPathSources, applyDefaultQuality, isApiBackend } from './config'
+import { getConfig, saveConfig, normalizeConfig, normalizeBaseUrl, GoMusicDlConfig, hotPathSources, applyDefaultQuality, isApiBackend } from './config'
 import { bodyToString, parseBody } from './http-body'
 import {
   searchSongs,
@@ -23,6 +23,7 @@ import {
   fetchCategoryPlaylistsApi,
   fetchUserPlaylistsApi,
   fetchCollectionSongsApi,
+  fetchUpstreamResponse,
   GoSong,
   GoTopList,
 } from './client'
@@ -1064,6 +1065,51 @@ router.get('/backend/recommend', async (req: HTTPRequest) => {
   try {
     const items = await fetchRecommendApi(config, sourcesFromQuery(req))
     return jsonResponse({ items })
+  } catch (e) {
+    return jsonResponse({ error: String((e as Error)?.message || e) }, 502)
+  }
+})
+
+// gmd 前端直连代理（issue #8 方案 B）：前端直连请求无法携带插件保存的管理员会话，
+// 上游开启 requireAuth 后这些端点 401。前端包装层在直连收到 401 时改走本路由转发
+// （fetchUpstreamResponse 自动带会话 + 401 重登重试）。仅放行只读白名单端点，避免
+// 变成通用转发跳板；未开鉴权的部署直连永远成功，本路由不会被触发（零行为变化）。
+// 返回 { status, body } 透传上游状态码，前端按直连响应同形语义（ok/status/text）处理。
+const GMD_PROXY_PATHS = new Set([
+  '/recommend',
+  '/playlist_categories',
+  '/category_playlists',
+  '/user_playlists',
+  '/playlist',
+  '/album',
+  '/switch_source',
+  '/inspect',
+])
+
+router.get('/backend/gmd', async (req: HTTPRequest) => {
+  const config = await getConfig()
+  if (isApiBackend(config)) {
+    return jsonResponse({ error: '该代理仅用于 go-music-dl 后端，api 模式无需启用' }, 400)
+  }
+  // 沙箱 URLSearchParams 仅保证 get 可用，delete/toString 等未必实现：
+  // 直接在原始 query 字符串上剔除 path，同时保留 sources=a&sources=b 这类重复键。
+  const rawQuery = String(req.query || '')
+  const path = String(new URLSearchParams(rawQuery).get('path') || '')
+  if (!GMD_PROXY_PATHS.has(path)) {
+    return jsonResponse({ error: `path 不在代理白名单: ${path || '(空)'}` }, 400)
+  }
+  const base = normalizeBaseUrl(config.baseUrl, config.basePath)
+  if (!base) {
+    return jsonResponse({ error: '请先在设置中填写服务地址' }, 400)
+  }
+  const rest = rawQuery
+    .split('&')
+    .filter((pair) => pair && decodeURIComponent((pair.split('=')[0] || '')) !== 'path')
+    .join('&')
+  const url = `${base}${path}${rest ? `?${rest}` : ''}`
+  try {
+    const r = await fetchUpstreamResponse(config, url, 30000)
+    return jsonResponse({ status: r.status, body: r.text })
   } catch (e) {
     return jsonResponse({ error: String((e as Error)?.message || e) }, 502)
   }

@@ -251,6 +251,41 @@ export function gmdFetch(url, opts = {}) {
   return fetch(url, { credentials: 'omit', ...opts })
 }
 
+// 上游是否已确认开启站点鉴权（首次直连 401 后置位）：置位后跳过注定 401 的直连，
+// 直接走插件代理。仅页面会话内存态，重载插件页后重新探测一次，代价一次 401 往返。
+let upstreamAuthRequired = false
+
+// gmdFetchSmart — 前端直连的「401 自动回退代理」包装（issue #8 方案 B）。
+// 优先直连 go-music-dl：未开鉴权的部署行为与历史完全一致（不触发任何新路径）；
+// 直连返回 401（上游开启 requireAuth）时记住状态，改走插件后端代理
+// （/backend/gmd 白名单转发，插件侧自动携带管理员会话并支持 401 重登重试）。
+// 返回与 fetch Response 同形的最小对象（ok/status/text/json），调用点无感切换。
+// params 可带或不带前导 '?'（discover 的 cat.query 自带）。
+export async function gmdFetchSmart(path, params) {
+  const q = params ? String(params).replace(/^\?+/, '') : ''
+  if (!upstreamAuthRequired) {
+    const b = normalizeBaseUrl(store.config.baseUrl)
+    const res = await gmdFetch(`${b}${path}${q ? '?' + q : ''}`, {
+      headers: { 'X-Requested-With': 'XMLHttpRequest' },
+    })
+    if (res.status !== 401) return res
+    upstreamAuthRequired = true
+  }
+  // 回退代理：X-Plugin-Timeout-Ms 放宽宿主网关 30s 默认值（后端 fetch 上游上限 30s）
+  const r = await fetchAuth(
+    `./backend/gmd?path=${encodeURIComponent(path)}${q ? '&' + q : ''}`,
+    { headers: { 'X-Plugin-Timeout-Ms': '45000' } },
+  )
+  const status = Number(r && r.status) || 0
+  const body = String((r && r.body) ?? '')
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    text: async () => body,
+    json: async () => JSON.parse(body),
+  }
+}
+
 // 判断 fetch 失败是否为网络层错误（地址错误/服务未启动/CORS 等），便于给出友好提示。
 // 注意：不能只看 e.name === 'TypeError'——任何 TypeError（如 xxx.find is not a function）
 // 都会被误判为网络错误，导致代码 bug 伪装成「请检查服务地址」；必须匹配 fetch 在
@@ -366,9 +401,7 @@ export async function switchSource(song, opts = {}) {
   })
   if (opts.target) p.set('target', opts.target)
   try {
-    const res = await gmdFetch(`${base}/switch_source?${p.toString()}`, {
-      headers: { 'X-Requested-With': 'XMLHttpRequest' },
-    })
+    const res = await gmdFetchSmart('/switch_source', p.toString())
     if (res.status === 404) return false
     if (!res.ok) return null
     const j = await res.json()
@@ -411,22 +444,22 @@ export async function inspectSong(song) {
   // 与 buildStreamUrl 同款：网易云注入音质档位，使列表显示的 bitrate = 实际播放音质
   const extra = { ...(song.extra || {}) }
   if (song.source === 'netease') extra.level = effectiveQuality()
-  const url =
-    store.config.backendType === 'api'
-      ? `${rootBaseUrl(store.config.baseUrl)}/api/v1/music/inspect?id=${encodeURIComponent(song.id)}&source=${encodeURIComponent(song.source)}&duration=${song.duration || 0}`
-      : (() => {
-          const p = new URLSearchParams({
-            id: song.id,
-            source: song.source,
-            duration: song.duration || 0,
-            extra: JSON.stringify(extra),
-          })
-          return `${base}/inspect?${p.toString()}`
-        })()
   try {
-    const res = await gmdFetch(url, {
-      headers: { 'X-Requested-With': 'XMLHttpRequest' },
-    })
+    const res =
+      store.config.backendType === 'api'
+        ? await gmdFetch(
+            `${rootBaseUrl(store.config.baseUrl)}/api/v1/music/inspect?id=${encodeURIComponent(song.id)}&source=${encodeURIComponent(song.source)}&duration=${song.duration || 0}`,
+            { headers: { 'X-Requested-With': 'XMLHttpRequest' } },
+          )
+        : await gmdFetchSmart(
+            '/inspect',
+            new URLSearchParams({
+              id: song.id,
+              source: song.source,
+              duration: song.duration || 0,
+              extra: JSON.stringify(extra),
+            }).toString(),
+          )
     const result = !res.ok
       ? { valid: false, bitrate: '' }
       : await res

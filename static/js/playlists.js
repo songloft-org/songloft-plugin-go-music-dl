@@ -9,7 +9,7 @@ import {
 import { escapeHtml, showSnackbar } from './util.js'
 import {
   normalizeBaseUrl,
-  gmdFetch,
+  gmdFetchSmart,
   isNetworkError,
   buildCoverUrl,
   friendlyError,
@@ -261,8 +261,10 @@ export async function loadUserPlaylists() {
       store.myListLoaded = true
       return
     }
-    const url = `${base}/user_playlists?sources=${sources.map(encodeURIComponent).join('&sources=')}`
-    const res = await gmdFetch(url, { headers: { 'X-Requested-With': 'XMLHttpRequest' } })
+    const res = await gmdFetchSmart(
+      '/user_playlists',
+      `sources=${sources.map(encodeURIComponent).join('&sources=')}`,
+    )
     if (res.status === 401) {
       listEl.innerHTML = `<div class="empty-state">${UPSTREAM_AUTH_HINT}</div>`
       return
@@ -348,10 +350,10 @@ export async function openCollection(pl, endpoint, showImport, page = 1) {
   try {
     // 歌单/专辑详情页同样按 go-music-dl 的 WebPageSize（默认 30）分页，只传 page，
     // 每页渲染约 30 首，避免一次渲染过多歌曲导致页面卡顿（与搜索页行为一致）。
-    const url =
-      `${base}/${endpoint}?id=${encodeURIComponent(pl.id)}` +
-      `&source=${encodeURIComponent(pl.source)}&page=${page}`
-    const res = await gmdFetch(url, { headers: { 'X-Requested-With': 'XMLHttpRequest' } })
+    const res = await gmdFetchSmart(
+      `/${endpoint}`,
+      `id=${encodeURIComponent(pl.id)}&source=${encodeURIComponent(pl.source)}&page=${page}`,
+    )
     if (!res.ok) {
       listEl.innerHTML = `<div class="empty-state">加载失败: HTTP ${res.status}</div>`
       return
@@ -546,9 +548,10 @@ async function loadAllCollectionSongs(pl, endpoint) {
       `&source=${encodeURIComponent(pl.source)}&page=${page}`
     let html
     try {
-      const res = await gmdFetch(url, {
-        headers: { 'X-Requested-With': 'XMLHttpRequest' },
-      })
+      const res = await gmdFetchSmart(
+        `/${endpoint}`,
+        `id=${encodeURIComponent(pl.id)}&source=${encodeURIComponent(pl.source)}&page=${page}`,
+      )
       if (!res.ok) break
       html = await res.text()
     } catch (e) {

@@ -6,7 +6,7 @@ import { escapeHtml } from './util.js'
 import {
   API,
   normalizeBaseUrl,
-  gmdFetch,
+  gmdFetchSmart,
   isNetworkError,
   friendlyError,
   UPSTREAM_AUTH_HINT,
@@ -157,8 +157,10 @@ export async function loadRecommend() {
       const r = await API.backendRecommend(sources)
       playlists = Array.isArray(r.items) ? r.items : []
     } else {
-      const url = `${base}/recommend?sources=${sources.map(encodeURIComponent).join('&sources=')}`
-      const res = await gmdFetch(url, { headers: { 'X-Requested-With': 'XMLHttpRequest' } })
+      const res = await gmdFetchSmart(
+        '/recommend',
+        `sources=${sources.map(encodeURIComponent).join('&sources=')}`,
+      )
       if (res.status === 401) {
         listEl.innerHTML = `<div class="empty-state">${UPSTREAM_AUTH_HINT}</div>`
         return

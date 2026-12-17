@@ -8,7 +8,7 @@ import {
   sourceLabel,
   FALLBACK_COVER,
 } from './state.js'
-import { normalizeBaseUrl, gmdFetch, isNetworkError, API, buildCoverUrl, UPSTREAM_AUTH_HINT } from './api.js'
+import { normalizeBaseUrl, gmdFetchSmart, isNetworkError, API, buildCoverUrl, UPSTREAM_AUTH_HINT } from './api.js'
 import { escapeHtml } from './util.js'
 import { parsePlaylists, renderPlaylistRow, openSongsView } from './playlists.js'
 
@@ -30,10 +30,7 @@ function activeSources() {
 }
 
 function fetchText(path, params) {
-  const b = base()
-  return gmdFetch(`${b}${path}?${params}`, {
-    headers: { 'X-Requested-With': 'XMLHttpRequest' },
-  })
+  return gmdFetchSmart(path, params)
 }
 
 // ---------- 每日推荐（支持平台筛选：选平台后显示对应歌单，对齐 go-music-dl 原生 tab） ----------
@@ -284,9 +281,7 @@ async function openCategory(cat) {
       items.forEach((pl) => gridEl.appendChild(renderPlaylistRow(pl)))
       return
     }
-    const res = await gmdFetch(`${b}/category_playlists${cat.query}`, {
-      headers: { 'X-Requested-With': 'XMLHttpRequest' },
-    })
+    const res = await gmdFetchSmart('/category_playlists', cat.query)
     if (!res.ok) {
       gridEl.innerHTML = `<div class="empty-state">加载失败: HTTP ${res.status}</div>`
       return

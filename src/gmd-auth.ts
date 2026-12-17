@@ -136,9 +136,14 @@ async function loginAndCache(
   throw new Error(`go-music-dl 登录失败: HTTP ${status}`)
 }
 
+// 并发单飞：多个业务请求同时收到 401 时（批量导入、并行翻页）共享同一次重登，
+// 避免并发重复登录——上游登录有失败次数锁定（auth.go loginLockedUntil），
+// 短时间内多次失败会把账号锁住，导致后续所有请求都拿不到会话。
+let inflightLogin: Promise<Record<string, string>> | null = null
+
 /**
  * 取 gmd session Cookie 请求头；无凭据时返回空对象（调用方按免鉴权请求处理）。
- * forceRefresh：上游返回 401 时强制重登一次。
+ * forceRefresh：上游返回 401 时强制重登一次（并发调用合并为单次登录）。
  */
 export async function getGmdCookieHeader(
   config: GoMusicDlConfig,
@@ -149,7 +154,16 @@ export async function getGmdCookieHeader(
     const cached = await readCachedSession()
     if (cached) return { Cookie: `${GMD_SESSION_COOKIE}=${cached.cookie}` }
   }
-  const cookie = await loginAndCache(config)
-  await writeCachedSession(cookie)
-  return { Cookie: `${GMD_SESSION_COOKIE}=${cookie}` }
+  // 已有进行中的登录（无论由谁触发）直接复用其结果
+  if (inflightLogin) return inflightLogin
+  inflightLogin = (async () => {
+    try {
+      const cookie = await loginAndCache(config)
+      await writeCachedSession(cookie)
+      return { Cookie: `${GMD_SESSION_COOKIE}=${cookie}` }
+    } finally {
+      inflightLogin = null
+    }
+  })()
+  return inflightLogin
 }

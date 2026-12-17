@@ -1,10 +1,12 @@
-// gmd-auth 纯函数测试（由 npm test 预先用 esbuild 转译到 tests/.gen/gmd-auth.mjs）
-// 覆盖 Set-Cookie 解析（gmd music_dl_session，auth.go 同名契约）。
+// gmd-auth 测试（由 npm test 预先用 esbuild 转译到 tests/.gen/gmd-auth.mjs）
+// 覆盖 Set-Cookie 解析（gmd music_dl_session，auth.go 同名契约）
+// 与登录/缓存/并发单飞链路（issue #8 修复配套）。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   extractCookieValue,
   parseSessionFromHeaders,
+  getGmdCookieHeader,
 } from './.gen/gmd-auth.mjs'
 
 test('extractCookieValue：从 Set-Cookie 提取 music_dl_session 值', () => {
@@ -43,4 +45,78 @@ test('parseSessionFromHeaders：小写键与单字符串形态兜底、缺失返
   )
   assert.equal(parseSessionFromHeaders({}), '')
   assert.equal(parseSessionFromHeaders(null), '')
+})
+
+// —— 登录/缓存/并发单飞链路（mock 宿主 storage 与 net.httpStream） ——
+
+const AUTH_CONFIG = {
+  baseUrl: 'http://gmd.test',
+  basePath: '/music',
+  gmdAuthUser: 'u',
+  gmdAuthPass: 'p',
+}
+
+/** 构造宿主环境 mock：内存 storage + 登录恒 302 带 Set-Cookie；返回登录计数 */
+function mockHost() {
+  const store = new Map()
+  const state = { loginCalls: 0 }
+  globalThis.songloft = {
+    storage: {
+      get: async (k) => (store.has(k) ? store.get(k) : null),
+      set: async (k, v) => {
+        store.set(k, v)
+      },
+    },
+    net: {
+      httpStream: () => {
+        state.loginCalls++
+        return {
+          response: Promise.resolve({
+            status: 302,
+            headers: {
+              'Set-Cookie': [`music_dl_session=sess.${state.loginCalls}; Path=/music; HttpOnly`],
+            },
+          }),
+          cancel: () => {},
+        }
+      },
+    },
+  }
+  return state
+}
+
+test('getGmdCookieHeader：并发 forceRefresh 合并为单次登录（单飞）', async () => {
+  const env = mockHost()
+  const [a, b, c] = await Promise.all([
+    getGmdCookieHeader(AUTH_CONFIG, true),
+    getGmdCookieHeader(AUTH_CONFIG, true),
+    getGmdCookieHeader(AUTH_CONFIG, true),
+  ])
+  assert.equal(env.loginCalls, 1)
+  assert.equal(a.Cookie, 'music_dl_session=sess.1')
+  assert.equal(b.Cookie, a.Cookie)
+  assert.equal(c.Cookie, a.Cookie)
+})
+
+test('getGmdCookieHeader：顺序 forceRefresh 各自重登', async () => {
+  const env = mockHost()
+  const first = await getGmdCookieHeader(AUTH_CONFIG, true)
+  const second = await getGmdCookieHeader(AUTH_CONFIG, true)
+  assert.equal(env.loginCalls, 2)
+  assert.notEqual(first.Cookie, second.Cookie)
+})
+
+test('getGmdCookieHeader：非 force 复用缓存会话，不触发登录', async () => {
+  const env = mockHost()
+  await getGmdCookieHeader(AUTH_CONFIG, true)
+  const cached = await getGmdCookieHeader(AUTH_CONFIG)
+  assert.equal(env.loginCalls, 1)
+  assert.equal(cached.Cookie, 'music_dl_session=sess.1')
+})
+
+test('getGmdCookieHeader：无凭据返回空对象且不登录', async () => {
+  const env = mockHost()
+  const headers = await getGmdCookieHeader({ baseUrl: 'http://gmd.test' })
+  assert.deepEqual(headers, {})
+  assert.equal(env.loginCalls, 0)
 })

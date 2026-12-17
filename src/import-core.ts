@@ -5,6 +5,7 @@
 import type { GoMusicDlConfig } from './config'
 import { isApiBackend } from './config'
 import { buildInspectUrl, toGoSong } from './client'
+import { getGmdCookieHeader, clearCachedSession } from './gmd-auth'
 
 export interface SongItem {
   id: string
@@ -59,31 +60,49 @@ export async function probeDownloadable(
   deadline?: { hit: boolean },
 ): Promise<'ok' | 'dead' | 'unknown'> {
   if (deadline?.hit) return 'unknown'
+  const apiMode = isApiBackend(config)
   const url = buildInspectUrl(
     toGoSong(item),
     config.baseUrl,
     config.basePath,
-    isApiBackend(config),
+    apiMode,
   )
   if (!url) return 'dead' // baseUrl 为空：与旧口径一致按不可用处理（/import/batch 另有显式 400）
+  // 上游开启 requireAuth 后 inspect 同样被拦截（issue #8）：带管理员会话探测，
+  // 401 清缓存重登一次再试；仍失败按 'unknown' 放行——鉴权问题不能误判成「歌曲失效」。
+  // api 后端无站点级鉴权，不带 Cookie。重登由 gmd-auth 单飞合并，批量探测只登一次。
+  let cookieHeader: Record<string, string> = {}
+  if (!apiMode) {
+    cookieHeader = await getGmdCookieHeader(config).catch(() => ({}))
+  }
   // 超时兜底：X-Fetch-Timeout-Ms=6000（inspect 上游自带 5s client 超时，6s 是余量）
-  // + QuickJS 侧 8s Promise.race 双保险。宿主 fetch 默认 30s，不设头时批量探测
-  // 最坏要把整批预算耗在卡死的 inspect 上。
+  // + QuickJS 侧 8s Promise.race 双保险（重试共享同一个兜底 Promise，总预算仍 8s）。
+  // 宿主 fetch 默认 30s，不设头时批量探测最坏要把整批预算耗在卡死的 inspect 上。
   let timer: any = null
   const timeout = new Promise<'unknown'>((resolve) => {
     timer = setTimeout(() => resolve('unknown'), 8000)
   })
-  try {
-    const res: any = await Promise.race([
+  const attempt = (headers: Record<string, string>): Promise<any> =>
+    Promise.race([
       fetch(url, {
         method: 'GET',
         headers: {
           'X-Requested-With': 'XMLHttpRequest',
           'X-Fetch-Timeout-Ms': '6000',
+          ...headers,
         },
       }),
       timeout,
     ])
+  try {
+    let res: any = await attempt(cookieHeader)
+    if (res && res.status === 401 && cookieHeader.Cookie) {
+      await clearCachedSession()
+      cookieHeader = await getGmdCookieHeader(config, true).catch(() => ({}))
+      if (cookieHeader.Cookie) {
+        res = await attempt(cookieHeader)
+      }
+    }
     // 超时分支返回的是字符串 'unknown'，直接放行（inspect 上游自带 5s 上限，8s 是余量）
     if (typeof res.status !== 'number') return 'unknown'
     if (!res.ok) return 'unknown'
