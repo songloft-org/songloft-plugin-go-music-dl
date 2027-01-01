@@ -149,6 +149,8 @@
         #castBtn { flex: 0 0 auto; }
         #castBtn svg { display: block; }
         #castBtn.cast-active { color: var(--md-primary, #5b5fc7); background: rgba(99,102,241,.12); }
+        #pbStopBtn { flex: 0 0 auto; }
+        #pbStopBtn svg { display: block; }
         /* 扫码登录（设置页「账号登录」分组） */
         .qr-source-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--md-outline-variant, #eee); }
         .qr-source-row:last-child { border-bottom: none; }
@@ -590,6 +592,10 @@
         </div>
         <button class="btn-icon" id="pbPlayBtn" title="播放/暂停">
             <span class="material-symbols-outlined">play_arrow</span>
+        </button>
+        <!-- 投放模式停止按钮：独立内联 SVG（图标字体为子集，不含 stop 字形） -->
+        <button class="btn-icon gmd-pb-stop-btn" id="pbStopBtn" title="停止播放" aria-label="停止播放" style="display:none;">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg>
         </button>
         <div class="progress-bar-container">
             <span class="progress-time" id="pbCurrent">0:00</span>

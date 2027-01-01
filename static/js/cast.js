@@ -23,20 +23,72 @@ import { readStoredJson, writeStoredJson, clearPlaybackState } from './persist.j
 
 const CAST_KEY = 'gmd-cast-state'
 const MIOT_BASE = '/api/v1/jsplugin/miot/mina'
-const POLL_MS = 1500 // miot /mina/status 底层有 4s 缓存 + 位置外推，1.5s 轮询即够
-// play-url 下发后等待 status 变为 playing 的窗口；超时仍 stopped 视为播放失败（音源失效等）
+const MIOT_API_BASE = '/api/v1/jsplugin/miot/api'
+const GROUP_CACHE_TTL_MS = 60_000
+const POLL_MS = 1500 // miot /mina/status 底层有 5s 缓存 + 位置外推，1.5s 轮询即够
+// play-url 或 resume 下发后的保护窗口；期间忽略瞬态 paused/unknown/stopped，避免误判
 const PLAY_CONFIRM_MS = 8000
+// 同曲播放请求短防抖窗口（覆盖双击/触控重复触发）
+const PLAY_DEDUPE_MS = 800
+// 保护窗口结束后，需跨过 miot 5s 状态缓存窗口再次确认 paused 且进度未前进，才采信设备已暂停
+const PAUSED_CONFIRM_MS = 6000
 
 // 投放会话状态（不持久化；持久化的只有连接选择）
 const cast = {
   playing: false, // 我方最后一次指令期望的播放态
-  awaitingPlay: false, // play-url 已下发，等待 status 确认
+  awaitingPlay: false, // play-url/resume 已下发，等待 status 确认
+  playDispatched: false, // 当前播放请求是否已发出 miot 指令（取链阶段为 false）
   issuedAt: 0,
+  pausedAt: 0, // 最近一次我方成功发送 pause 的时间戳
+  pausedSince: 0, // 保护窗口后首次观测到 paused 的时间戳
+  pausedSamplePos: null, // pausedSince 时刻的设备上报进度
+  progressAnchorPos: 0, // 单调外推基准进度（秒）
+  progressAnchorAt: 0, // 单调外推基准时间戳（0 表示不外推）
   lastVolume: null, // 最近一次已知的音箱音量（静音恢复用）
   muted: false,
 }
 let pollTimer = null
 let pollInFlight = false
+let playSeq = 0 // 单调递增控制序号：使被新指令取代的取链/下发/轮询自动失效
+let playInFlightKey = ''
+let toggleInFlight = false
+let lastPlayKey = ''
+let lastPlayAt = 0
+let groupPeersCache = { key: '', fetchedAt: 0, peers: [] }
+
+function resetGroupCache() {
+  groupPeersCache = { key: '', fetchedAt: 0, peers: [] }
+}
+
+function castSongKey(song) {
+  if (!song) return ''
+  if (
+    song.source != null &&
+    song.id != null &&
+    (song.source !== '' || song.id !== '')
+  ) {
+    return `${song.source}__${song.id}`
+  }
+  return `${song.name || ''}__${song.artist || ''}`
+}
+
+function resetPollTracking(anchorPos = 0, anchorAt = 0) {
+  cast.pausedSince = 0
+  cast.pausedSamplePos = null
+  cast.progressAnchorPos = Math.max(0, Number(anchorPos) || 0)
+  cast.progressAnchorAt = anchorAt
+}
+
+function extrapolatedPosition(now) {
+  if (!cast.progressAnchorAt) return cast.progressAnchorPos
+  const elapsed = Math.max(0, (now - cast.progressAnchorAt) / 1000)
+  return cast.progressAnchorPos + elapsed
+}
+
+function currentSongDuration() {
+  const song = store.queue[store.currentIndex]
+  return Number(song && song.duration) || 0
+}
 
 // ---------- 连接选择持久化（gmd- 前缀键名，所有插件与宿主同源共享 localStorage） ----------
 
@@ -58,17 +110,147 @@ async function miotPost(action, body) {
   }
 }
 
-// 查一次物理状态（含缓存 + 位置外推）；失败返回 null（按 miot 集成指南：保持轮询不销毁上下文）
-async function fetchStatusOnce() {
+async function fetchStatusFor(accountId, deviceId) {
   try {
     const q =
-      `account_id=${encodeURIComponent(store.cast.accountId)}` +
-      `&device_id=${encodeURIComponent(store.cast.deviceId)}`
+      `account_id=${encodeURIComponent(accountId)}` +
+      `&device_id=${encodeURIComponent(deviceId)}`
     const j = await hostPluginFetch(`${MIOT_BASE}/status?${q}`)
     return j && j.success ? j.data : null
   } catch {
     return null
   }
+}
+
+// 查一次主音箱物理状态（含缓存 + 位置外推）；失败返回 null（按 miot 集成指南：保持轮询不销毁上下文）
+function fetchStatusOnce() {
+  return fetchStatusFor(store.cast.accountId, store.cast.deviceId)
+}
+
+async function getGroupPeers(accountId, deviceId) {
+  const key = `${accountId}__${deviceId}`
+  const now = Date.now()
+  if (
+    groupPeersCache.key === key &&
+    groupPeersCache.fetchedAt > 0 &&
+    now - groupPeersCache.fetchedAt < GROUP_CACHE_TTL_MS
+  ) {
+    return groupPeersCache.peers
+  }
+  const peerMap = new Map()
+  try {
+    const j = await hostPluginFetch(`${MIOT_API_BASE}/groups`)
+    const groups = j && j.success && Array.isArray(j.data) ? j.data : []
+    for (const g of groups) {
+      const members = g && Array.isArray(g.members) ? g.members : []
+      const matched = members.some(
+        (m) => m && m.account_id === accountId && m.device_id === deviceId,
+      )
+      if (!matched) continue
+      for (const m of members) {
+        if (!m || !m.account_id || !m.device_id) continue
+        const mKey = `${m.account_id}__${m.device_id}`
+        if (mKey === key || peerMap.has(mKey)) continue
+        peerMap.set(mKey, { accountId: m.account_id, deviceId: m.device_id })
+      }
+    }
+  } catch {
+    // 分组接口不可用时退化为单设备轮询
+  }
+  const peers = [...peerMap.values()]
+  if (store.cast.accountId === accountId && store.cast.deviceId === deviceId) {
+    groupPeersCache = { key, fetchedAt: now, peers }
+  }
+  return peers
+}
+
+function fuseGroupStatuses(primary, peerResults) {
+  const samples = []
+  if (primary) samples.push(primary)
+  for (const st of peerResults) {
+    if (st) samples.push(st)
+  }
+  if (!samples.length) return null
+
+  const numPos = (d) =>
+    d && d.position != null && Number.isFinite(Number(d.position))
+      ? Number(d.position)
+      : null
+  const maxPosOf = (list) => {
+    let best = null
+    for (const d of list) {
+      const p = numPos(d)
+      if (p != null && (best == null || p > best)) best = p
+    }
+    return best
+  }
+
+  let volume = null
+  if (
+    primary &&
+    primary.volume != null &&
+    Number.isFinite(Number(primary.volume))
+  ) {
+    volume = Number(primary.volume)
+  } else {
+    for (const d of samples) {
+      if (d.volume != null && Number.isFinite(Number(d.volume))) {
+        volume = Number(d.volume)
+        break
+      }
+    }
+  }
+
+  const playing = samples.filter((d) => d.state === 'playing')
+  const paused = samples.filter((d) => d.state === 'paused')
+  const allStopped = samples.every((d) => d.state === 'stopped')
+
+  let state = 'unknown'
+  let position = null
+  if (playing.length) {
+    state = 'playing'
+    position = maxPosOf(playing)
+  } else if (paused.length) {
+    state = 'paused'
+    position = maxPosOf(paused)
+  } else if (allStopped) {
+    state = 'stopped'
+    position = maxPosOf(samples)
+  } else {
+    position = maxPosOf(samples)
+  }
+
+  const out = { state, is_playing: state === 'playing' }
+  if (position != null) out.position = position
+  if (volume != null) out.volume = volume
+  return out
+}
+
+// 优先查主音箱；仅当主音箱未报告 playing 且属于音箱组时，再补查同组成员并融合状态
+async function fetchFusedStatus() {
+  const { accountId, deviceId } = store.cast
+  const primary = await fetchStatusFor(accountId, deviceId)
+  if (primary && primary.state === 'playing') return primary
+  if (
+    !store.cast.connected ||
+    store.cast.accountId !== accountId ||
+    store.cast.deviceId !== deviceId
+  ) {
+    return primary
+  }
+  const peers = await getGroupPeers(accountId, deviceId)
+  if (!peers.length) return primary
+  if (
+    !store.cast.connected ||
+    store.cast.accountId !== accountId ||
+    store.cast.deviceId !== deviceId
+  ) {
+    return primary
+  }
+  const peerResults = await Promise.all(
+    peers.map((p) => fetchStatusFor(p.accountId, p.deviceId)),
+  )
+  return fuseGroupStatuses(primary, peerResults)
 }
 
 // ---------- 设备列表 ----------
@@ -150,6 +332,14 @@ export async function loadCastDevices() {
 // ---------- 连接 / 断开 ----------
 
 async function connectDevice(dev) {
+  playSeq++
+  playInFlightKey = ''
+  resetGroupCache()
+  cast.playing = false
+  cast.awaitingPlay = false
+  cast.playDispatched = false
+  cast.pausedAt = 0
+  resetPollTracking(0, 0)
   store.cast = {
     connected: true,
     accountId: dev.accountId,
@@ -177,18 +367,25 @@ async function connectDevice(dev) {
 // 断开连接：取音箱最后进度 → 停音箱 → 本地从该进度无缝续播
 export async function disconnectCast() {
   if (!store.cast.connected) return
+  playSeq++
+  playInFlightKey = ''
   const song = store.queue[store.currentIndex]
-  const st = await fetchStatusOnce() // 必须在 stop 之前取：stop 会把设备位置清零
+  const wasPlaying = cast.playing
+  const st = await fetchFusedStatus() // 必须在 stop 之前取：stop 会把设备位置清零
   const pos = st && Number(st.position) > 0 ? Number(st.position) : 0
   const wasActive =
-    cast.playing || (st && (st.state === 'playing' || st.state === 'paused'))
+    wasPlaying || (st && (st.state === 'playing' || st.state === 'paused'))
   stopPolling()
   await miotPost('stop', {
     account_id: store.cast.accountId,
     device_id: store.cast.deviceId,
   })
+  resetGroupCache()
   cast.playing = false
   cast.awaitingPlay = false
+  cast.playDispatched = false
+  cast.pausedAt = 0
+  resetPollTracking(0, 0)
   store.cast.connected = false
   persistCastState()
   updateCastButton()
@@ -205,85 +402,192 @@ export async function disconnectCast() {
 
 // 投放播歌：本地静音 → 生成音箱可达直链 → miot play-url → 轮询接管进度/歌词
 async function castPlaySong(song) {
-  // 本地立刻静音并停止取流，避免连接/切歌瞬间双声
-  const audio = getAudio()
-  if (audio.src) {
-    audio.pause()
-    audio.removeAttribute('src')
-    try {
-      audio.load()
-    } catch {
-      /* ignore */
-    }
-  }
-  updateNowPlaying(song, song.cover || '')
-  setPlayIcon(true) // 乐观显示，随后由轮询按实际状态校正
-  let url = null
-  try {
-    const j = await API.castStreamUrl(song)
-    url = j && j.url
-  } catch (e) {
-    showSnackbar('生成音箱播放地址失败：' + ((e && e.message) || e))
-    setPlayIcon(false)
+  if (!song || !store.cast.connected) return
+  const key = castSongKey(song)
+  const now = Date.now()
+  // 同曲请求已在途，或在刚下发播放的短防抖窗口内重复触发时直接忽略
+  if (key && key === playInFlightKey) return
+  if (
+    key &&
+    cast.playing &&
+    key === lastPlayKey &&
+    now - lastPlayAt < PLAY_DEDUPE_MS
+  ) {
     return
   }
-  if (!url) {
-    showSnackbar(
-      '无法生成音箱可访问的地址：请在「插件设置 → 对外可达地址」填写局域网地址',
-    )
-    setPlayIcon(false)
-    return
-  }
-  const ok = await miotPost('play-url', {
-    account_id: store.cast.accountId,
-    device_id: store.cast.deviceId,
-    url,
-  })
-  if (!ok) {
-    showSnackbar('投放到音箱失败，请检查音箱是否在线')
-    setPlayIcon(false)
-    return
-  }
+  const seq = ++playSeq
+  playInFlightKey = key
+  lastPlayKey = key
+  lastPlayAt = now
   cast.playing = true
   cast.awaitingPlay = true
-  cast.issuedAt = Date.now()
-  startPolling()
+  cast.playDispatched = false
+  cast.issuedAt = now
+  cast.pausedAt = 0
+  resetPollTracking(0, now)
+  store.castPosition = 0
+  try {
+    // 本地立刻静音并停止取流，避免连接/切歌瞬间双声
+    const audio = getAudio()
+    if (audio && audio.src) {
+      audio.pause()
+      audio.removeAttribute('src')
+      try {
+        audio.load()
+      } catch {
+        /* ignore */
+      }
+    }
+    updateNowPlaying(song, song.cover || '')
+    setPlayIcon(true) // 乐观显示，随后由轮询按实际状态校正
+    let url = null
+    try {
+      const j = await API.castStreamUrl(song)
+      url = j && j.url
+    } catch (e) {
+      if (seq !== playSeq || !store.cast.connected) return
+      cast.playing = false
+      cast.awaitingPlay = false
+      cast.playDispatched = false
+      resetPollTracking(0, 0)
+      showSnackbar('生成音箱播放地址失败：' + ((e && e.message) || e))
+      setPlayIcon(false)
+      return
+    }
+    if (seq !== playSeq || !store.cast.connected) return
+    if (!url) {
+      cast.playing = false
+      cast.awaitingPlay = false
+      cast.playDispatched = false
+      resetPollTracking(0, 0)
+      showSnackbar(
+        '无法生成音箱可访问的地址：请在「插件设置 → 对外可达地址」填写局域网地址',
+      )
+      setPlayIcon(false)
+      return
+    }
+    cast.playDispatched = true
+    const ok = await miotPost('play-url', {
+      account_id: store.cast.accountId,
+      device_id: store.cast.deviceId,
+      url,
+    })
+    if (seq !== playSeq || !store.cast.connected) return
+    if (!ok) {
+      cast.playing = false
+      cast.awaitingPlay = false
+      cast.playDispatched = false
+      resetPollTracking(0, 0)
+      showSnackbar('投放到音箱失败，请检查音箱是否在线')
+      setPlayIcon(false)
+      return
+    }
+    const dispatchedAt = Date.now()
+    cast.issuedAt = dispatchedAt
+    cast.progressAnchorAt = dispatchedAt
+    startPolling()
+  } finally {
+    if (seq === playSeq) playInFlightKey = ''
+  }
 }
 
 async function castToggle() {
-  if (cast.playing) {
-    const ok = await miotPost('pause', {
-      account_id: store.cast.accountId,
-      device_id: store.cast.deviceId,
-    })
-    if (ok) {
-      cast.playing = false
-      setPlayIcon(false)
+  if (toggleInFlight || !store.cast.connected) return
+  toggleInFlight = true
+  try {
+    // 会话期望处于播放态时始终优先暂停（即使图标因云端抖动误显）
+    if (cast.playing) {
+      const abortBeforeDispatch = !!playInFlightKey && !cast.playDispatched
+      const seq = ++playSeq
+      playInFlightKey = ''
+      if (abortBeforeDispatch) {
+        cast.playing = false
+        cast.awaitingPlay = false
+        cast.playDispatched = false
+        cast.pausedAt = Date.now()
+        resetPollTracking(0, 0)
+        setPlayIcon(false)
+        return
+      }
+      const ok = await miotPost('pause', {
+        account_id: store.cast.accountId,
+        device_id: store.cast.deviceId,
+      })
+      if (seq !== playSeq || !store.cast.connected) return
+      if (ok) {
+        cast.playing = false
+        cast.awaitingPlay = false
+        cast.playDispatched = false
+        cast.pausedAt = Date.now()
+        cast.pausedSince = 0
+        cast.pausedSamplePos = null
+        cast.progressAnchorAt = 0
+        setPlayIcon(false)
+      }
+      return
     }
-    return
-  }
-  // 先看设备态：paused → resume 续播；stopped/unknown → 重新下发当前曲（从开头播）
-  const st = await fetchStatusOnce()
-  if (st && st.state === 'paused') {
-    const ok = await miotPost('resume', {
-      account_id: store.cast.accountId,
-      device_id: store.cast.deviceId,
-    })
-    if (ok) {
+    const seq = playSeq
+    const st = await fetchFusedStatus()
+    if (seq !== playSeq || !store.cast.connected) return
+    if (st && st.state === 'playing') {
+      const now = Date.now()
       cast.playing = true
+      cast.awaitingPlay = false
+      cast.playDispatched = true
+      cast.pausedAt = 0
+      resetPollTracking(Number(st.position) || store.castPosition || 0, now)
       setPlayIcon(true)
+      startPolling()
+      return
     }
-    return
+    // 仅在设备明确处于 stopped 时才从开头重新下发，避免瞬态 unknown 误重播
+    if (st && st.state === 'stopped') {
+      const song = store.queue[store.currentIndex]
+      if (song) await castPlaySong(song)
+      return
+    }
+    if (st && (st.state === 'paused' || st.state === 'unknown')) {
+      const cmdSeq = ++playSeq
+      const ok = await miotPost('resume', {
+        account_id: store.cast.accountId,
+        device_id: store.cast.deviceId,
+      })
+      if (cmdSeq !== playSeq || !store.cast.connected) return
+      if (ok) {
+        const now = Date.now()
+        const resumePos = Math.max(
+          Number(st.position) || 0,
+          store.castPosition || 0,
+        )
+        cast.playing = true
+        cast.awaitingPlay = true
+        cast.playDispatched = true
+        cast.issuedAt = now
+        cast.pausedAt = 0
+        resetPollTracking(resumePos, now)
+        setPlayIcon(true)
+        startPolling()
+      } else if (st.state === 'unknown') {
+        showSnackbar('暂无法确认音箱状态，请稍后重试')
+      }
+      return
+    }
+    showSnackbar('暂无法获取音箱状态，请稍后重试')
+  } finally {
+    toggleInFlight = false
   }
-  const song = store.queue[store.currentIndex]
-  if (song) await castPlaySong(song)
 }
 
 // stopPlay 分支：停音箱 + 复位 UI（连接保持；本地持久化状态一并清除，与本地停播一致）
 async function castStopAll() {
+  playSeq++
+  playInFlightKey = ''
   stopPolling()
   cast.playing = false
   cast.awaitingPlay = false
+  cast.playDispatched = false
+  cast.pausedAt = 0
+  resetPollTracking(0, 0)
   setPlayIcon(false)
   clearPlaybackState()
   resetNowPlayingUI()
@@ -428,9 +732,11 @@ function stopPolling() {
 async function pollOnce() {
   if (pollInFlight || !store.cast.connected) return
   pollInFlight = true
+  const seq = playSeq
   try {
-    const st = await fetchStatusOnce()
-    if (!st || !store.cast.connected) return
+    const st = await fetchFusedStatus()
+    if (!st || seq !== playSeq || !store.cast.connected) return
+    const now = Date.now()
     if (st.volume != null) {
       const v = Number(st.volume)
       if (v > 0) {
@@ -439,41 +745,133 @@ async function pollOnce() {
       }
       setVolumeIcon(v > 0)
       // 滑杆同步：用户 4s 内操作过则不覆盖（避免拖动中被云端回值打断，4s 与 miot 音量锁定期对齐）
-      if (Date.now() - volumeInteractedAt > 4000) setVolumeUI(v)
+      if (now - volumeInteractedAt > 4000) setVolumeUI(v)
     }
-    // play-url 下发后的确认/失败判定
-    if (cast.awaitingPlay) {
-      if (st.state === 'playing') {
-        cast.awaitingPlay = false
-      } else if (
-        st.state === 'stopped' &&
-        Date.now() - cast.issuedAt > PLAY_CONFIRM_MS
-      ) {
-        cast.awaitingPlay = false
-        cast.playing = false
-        setPlayIcon(false)
-        showSnackbar('音箱未能播放该歌曲（音源可能已失效），可换一首试试')
+    const hasPos = st.position != null && Number.isFinite(Number(st.position))
+    const rawPos = hasPos ? Number(st.position) : null
+    const inGraceWindow =
+      cast.issuedAt > 0 && now - cast.issuedAt < PLAY_CONFIRM_MS
+
+    if (st.state === 'playing') {
+      cast.awaitingPlay = false
+      cast.pausedSince = 0
+      cast.pausedSamplePos = null
+      if (!cast.playing && now - cast.pausedAt >= PLAY_CONFIRM_MS) {
+        cast.playing = true
       }
-    }
-    // 播完自动切下一首：期望播放中但设备报 stopped（已排除启动失败窗口）
-    if (cast.playing && !cast.awaitingPlay && st.state === 'stopped') {
-      cast.playing = false
-      nextSong()
+      const pos = rawPos != null ? rawPos : store.castPosition || 0
+      cast.progressAnchorPos = Math.max(0, pos)
+      cast.progressAnchorAt = now
+      renderCastProgress(pos)
+      setPlayIcon(cast.playing)
       return
     }
-    renderCastProgress(st)
-    if (!cast.awaitingPlay) setPlayIcon(st.is_playing === true)
+
+    if (st.state === 'stopped') {
+      if (cast.awaitingPlay) {
+        if (now - cast.issuedAt >= PLAY_CONFIRM_MS) {
+          cast.awaitingPlay = false
+          cast.playing = false
+          cast.playDispatched = false
+          resetPollTracking(0, 0)
+          setPlayIcon(false)
+          showSnackbar('音箱未能播放该歌曲（音源可能已失效），可换一首试试')
+          renderCastProgress(0)
+        } else {
+          renderCastProgress(extrapolatedPosition(now))
+          setPlayIcon(true)
+        }
+        return
+      }
+      if (cast.playing) {
+        if (now - cast.issuedAt < PLAY_CONFIRM_MS) {
+          renderCastProgress(extrapolatedPosition(now))
+          setPlayIcon(true)
+          return
+        }
+        cast.playing = false
+        cast.playDispatched = false
+        resetPollTracking(0, 0)
+        nextSong()
+        return
+      }
+      const pos = rawPos != null ? rawPos : 0
+      resetPollTracking(pos, 0)
+      renderCastProgress(pos)
+      setPlayIcon(false)
+      return
+    }
+
+    if (st.state === 'unknown') {
+      // 瞬态未知状态：保持当前期望态与单调进度，不回退播放图标
+      if (cast.playing) {
+        renderCastProgress(extrapolatedPosition(now))
+        setPlayIcon(true)
+      } else {
+        setPlayIcon(false)
+      }
+      return
+    }
+
+    // st.state === 'paused'（或未识别的非 playing/stopped/unknown 状态）
+    if (cast.playing) {
+      // 保护窗口内忽略瞬态 paused，保持播放态与单调进度
+      if (inGraceWindow) {
+        renderCastProgress(extrapolatedPosition(now))
+        setPlayIcon(true)
+        return
+      }
+      // 即使云端仍报 paused，只要进度实际前进就视为播放中
+      if (
+        rawPos != null &&
+        cast.pausedSamplePos != null &&
+        rawPos > cast.pausedSamplePos
+      ) {
+        cast.awaitingPlay = false
+        cast.pausedSince = 0
+        cast.pausedSamplePos = null
+        cast.progressAnchorPos = Math.max(0, rawPos)
+        cast.progressAnchorAt = now
+        renderCastProgress(rawPos)
+        setPlayIcon(true)
+        return
+      }
+      if (!cast.pausedSince) {
+        cast.pausedSince = now
+        cast.pausedSamplePos = rawPos
+      } else if (cast.pausedSamplePos == null && rawPos != null) {
+        cast.pausedSamplePos = rawPos
+      }
+      if (now - cast.pausedSince >= PAUSED_CONFIRM_MS) {
+        const pos = rawPos != null ? rawPos : store.castPosition || 0
+        cast.playing = false
+        cast.awaitingPlay = false
+        cast.playDispatched = false
+        resetPollTracking(pos, 0)
+        renderCastProgress(pos)
+        setPlayIcon(false)
+        return
+      }
+      renderCastProgress(extrapolatedPosition(now))
+      setPlayIcon(true)
+      return
+    }
+
+    const pos = rawPos != null ? rawPos : 0
+    resetPollTracking(pos, 0)
+    renderCastProgress(pos)
+    setPlayIcon(false)
   } finally {
     pollInFlight = false
   }
 }
 
 // 用音箱状态驱动进度条/时间/歌词（音频元素未参与，等价于本地 syncProgress）
-function renderCastProgress(st) {
-  const song = store.queue[store.currentIndex]
-  const pos = Number(st.position) || 0
+function renderCastProgress(position) {
+  const dur = currentSongDuration()
+  const raw = Math.max(0, Number(position) || 0)
+  const pos = dur > 0 ? Math.min(raw, dur) : raw
   store.castPosition = pos
-  const dur = Number(song && song.duration) || 0
   const pct = dur > 0 ? Math.min((pos / dur) * 100, 100) : 0
   setBar('pbFill', 'pbThumb', pct)
   setBar('fpProgressFill', 'fpProgressThumb', pct)
@@ -533,6 +931,8 @@ export function closeCastPanel() {
 function updateCastButton() {
   const btn = document.getElementById('castBtn')
   if (btn) btn.classList.toggle('cast-active', !!store.cast.connected)
+  const stopBtn = document.getElementById('pbStopBtn')
+  if (stopBtn) stopBtn.style.display = store.cast.connected ? '' : 'none'
   const discBtn = document.getElementById('castDisconnectBtn')
   if (discBtn)
     discBtn.style.display = store.cast.connected ? 'inline-block' : 'none'
