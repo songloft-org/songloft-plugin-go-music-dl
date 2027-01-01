@@ -16,7 +16,8 @@
     "songs.write",
     "playlists.write",
     "inter-plugin",
-    "net"
+    "net",
+    "transcode"
   ],
   "publicPaths": [
     "/stream"

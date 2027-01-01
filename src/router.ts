@@ -34,7 +34,9 @@ import {
   karaokeToLxLyric,
 } from './lyrics-format'
 import { loopbackToLan } from './bridge-contract'
-import { encodeStreamToken, decodeStreamToken, StreamTokenError } from './stream-token'
+import { encodeStreamToken, decodeStreamToken, slimSongForStreamToken, StreamTokenError } from './stream-token'
+import type { StreamTokenSong } from './stream-token'
+import { canTranscodeStream, handleTranscodedStream } from './stream-transcode'
 import { toGoSong } from './client'
 import { callHostApi } from './host'
 import { diagnose } from './diagnostics'
@@ -315,7 +317,7 @@ function buildStreamUrl(base: string, token: string): string {
 async function makeDirectStreamUrl(song: GoSong): Promise<string | null> {
   try {
     const config = await getConfig()
-    const token = await encodeStreamToken(song)
+    const token = await encodeStreamToken(slimSongForStreamToken(song))
     if (!token) {
       // 密钥不可用：拒绝签发可伪造的直链，走入库播放回退
       console.log('[stream] token signing unavailable, skip direct url')
@@ -399,32 +401,43 @@ async function makeDirectStreamUrl(song: GoSong): Promise<string | null> {
 }
 
 // GET /stream/:token —— 音箱可直连的对外流端点（plugin.json publicPaths 已声明免鉴权）。
-// 解码 token → 还原歌曲元数据 → 302 重定向到 go-music-dl 真实直链（stream=1 实时流），
-// 由音箱直连原生 Go 服务器拉流（支持 Range / 大文件，不经 QuickJS 缓冲避免 504）。
+// 解码 token → 还原最小歌曲参数：
+// - Bilibili 且宿主支持 songloft.transcode + req.createStream() 时，经宿主托管 FFmpeg
+//   将 ftypiso5/M4S 实时转为 CBR MP3（非 ftyp 首部则直接透传）；
+// - 其余音源及老宿主 302 重定向到 go-music-dl 真实直链（stream=1 实时流），由音箱直连拉流。
 router.get('/stream/:token', async (req: HTTPRequest, params: any) => {
   const tok = String(params?.token || '')
   if (!tok) return jsonResponse({ error: 'missing token' }, 400)
-  let song: GoSong
+  let decoded: StreamTokenSong
   try {
     // 免鉴权端点：必须校验签名与有效期，历史无签名 token 一律拒绝
-    song = await decodeStreamToken<GoSong>(tok)
+    decoded = await decodeStreamToken<StreamTokenSong>(tok)
   } catch (e) {
     const msg = e instanceof StreamTokenError ? e.message : 'invalid token'
     return jsonResponse({ error: msg }, 400)
   }
-  if (!song?.id || !song?.source) {
+  const song = toGoSong(decoded)
+  if (!song.id || !song.source) {
     return jsonResponse({ error: 'invalid stream token' }, 400)
   }
   try {
     const config = await getConfig()
+    const prepared: GoSong = {
+      ...song,
+      extra: applyDefaultQuality(song.source, song.extra, config),
+    }
+    if (song.source === 'bilibili' && canTranscodeStream(req)) {
+      const internalUpstream = buildDownloadUrl(prepared, config.baseUrl, config.basePath, false)
+      if (!internalUpstream) {
+        return jsonResponse({ error: 'source_not_available' }, 404)
+      }
+      return await handleTranscodedStream(req, internalUpstream)
+    }
     // baseUrl 若为回环，需重写成本机 LAN 可达 IP，否则音箱访问不到 go-music-dl 后端
     const baseUrl = await loopbackToLan(config.baseUrl)
     // stream=1：实时流，支持 Range 透传；上游失效时 go-music-dl 返回 404/502，音箱识别为失效
     const upstream = buildDownloadUrl(
-      {
-        ...song,
-        extra: applyDefaultQuality(song.source, song.extra, config),
-      },
+      prepared,
       baseUrl,
       config.basePath,
       false,
