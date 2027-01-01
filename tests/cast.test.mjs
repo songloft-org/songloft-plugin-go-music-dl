@@ -90,6 +90,7 @@ function createEnv() {
     'pbFill',
     'pbThumb',
     'pbBitrate',
+    'pbStopBtn',
     'fpSongTitle',
     'fpSongArtist',
     'fpCoverImg',
@@ -178,7 +179,7 @@ function createEnv() {
 }
 
 async function flush() {
-  for (let i = 0; i < 10; i++) await Promise.resolve()
+  for (let i = 0; i < 40; i++) await Promise.resolve()
 }
 
 function deferred() {
@@ -569,6 +570,287 @@ test('取链期间点暂停直接取消下发；pause 后过期轮询结果不�
     )
     await flush()
     assert.equal(env.pbIcon.textContent, 'play_arrow')
+
+    await disconnectCast()
+  } finally {
+    await store.castHooks?.stop?.()
+    Date.now = origDateNow
+  }
+})
+
+test('分组融合：主音箱卡在 paused(1) 而同组成员 playing(103) 时保持 playing 且进度取 103', async () => {
+  const env = createEnv()
+  const { store } = await import('../static/js/state.js')
+  const { initCast, disconnectCast } = await import('../static/js/cast.js')
+  try {
+    setupBase(env, store)
+    initCast()
+    store.cast = {
+      connected: true,
+      accountId: 'acc1',
+      deviceId: 'grp-primary-1',
+      deviceName: 'Primary',
+    }
+    env.setFetch(async (req) => {
+      if (req.url.includes('/api/groups')) {
+        return jsonRes({
+          success: true,
+          data: [
+            {
+              id: 'g1',
+              name: 'Room',
+              members: [
+                { account_id: 'acc1', device_id: 'grp-primary-1' },
+                { account_id: 'acc1', device_id: 'grp-peer-1' },
+              ],
+            },
+          ],
+        })
+      }
+      if (req.url.includes('device_id=grp-primary-1')) {
+        return jsonRes({
+          success: true,
+          data: { state: 'paused', position: 1, volume: 20, is_playing: false },
+        })
+      }
+      if (req.url.includes('device_id=grp-peer-1')) {
+        return jsonRes({
+          success: true,
+          data: { state: 'playing', position: 103, volume: 18, is_playing: true },
+        })
+      }
+      if (req.url.includes('/cast/stream-url')) {
+        return jsonRes({ url: 'http://example.invalid/stream/1' })
+      }
+      return jsonRes({ success: true })
+    })
+
+    await store.castHooks.play(store.queue[0], 0)
+    await flush()
+    // 即使超过 14s 保护+确认窗口，仍按成员真实 playing 状态显示 103s（主音箱音量优先保留 20）
+    env.advance(20_000)
+    await env.tickPoll()
+    assert.equal(env.pbIcon.textContent, 'pause')
+    assert.equal(store.castPosition, 103)
+    assert.equal(env.elements.get('pbCurrent').textContent, '1:43')
+    assert.equal(env.elements.get('castVolumeValue').textContent, '20%')
+
+    // 断开续播同样读取融合后的真实进度 103，而非主音箱卡住的 1
+    await disconnectCast()
+    assert.equal(store.cast.connected, false)
+  } finally {
+    await store.castHooks?.stop?.()
+    Date.now = origDateNow
+  }
+})
+
+test('主音箱报告 playing 时不额外请求分组接口或成员状态', async () => {
+  const env = createEnv()
+  const { store } = await import('../static/js/state.js')
+  const { initCast, disconnectCast } = await import('../static/js/cast.js')
+  try {
+    setupBase(env, store)
+    initCast()
+    store.cast = {
+      connected: true,
+      accountId: 'acc1',
+      deviceId: 'grp-primary-2',
+      deviceName: 'Primary',
+    }
+    env.setFetch(async (req) => {
+      if (req.url.includes('/api/groups')) {
+        return jsonRes({
+          success: true,
+          data: [
+            {
+              id: 'g2',
+              name: 'Room',
+              members: [
+                { account_id: 'acc1', device_id: 'grp-primary-2' },
+                { account_id: 'acc1', device_id: 'grp-peer-2' },
+              ],
+            },
+          ],
+        })
+      }
+      if (req.url.includes('device_id=grp-primary-2')) {
+        return jsonRes({
+          success: true,
+          data: { state: 'playing', position: 30, volume: 20, is_playing: true },
+        })
+      }
+      if (req.url.includes('/cast/stream-url')) {
+        return jsonRes({ url: 'http://example.invalid/stream/1' })
+      }
+      return jsonRes({ success: true })
+    })
+
+    await store.castHooks.play(store.queue[0], 0)
+    await flush()
+    env.advance(2000)
+    await env.tickPoll()
+    assert.equal(env.countCalls('/api/groups'), 0)
+    assert.equal(env.countCalls('grp-peer-2'), 0)
+    assert.equal(store.castPosition, 30)
+
+    await disconnectCast()
+  } finally {
+    await store.castHooks?.stop?.()
+    Date.now = origDateNow
+  }
+})
+
+test('分组 stopped：仅在全部可达成员均为 stopped 时才触发自动切歌', async () => {
+  const env = createEnv()
+  const { store } = await import('../static/js/state.js')
+  const { initCast, disconnectCast } = await import('../static/js/cast.js')
+  try {
+    setupBase(env, store)
+    initCast()
+    store.cast = {
+      connected: true,
+      accountId: 'acc1',
+      deviceId: 'grp-primary-3',
+      deviceName: 'Primary',
+    }
+    let peerState = { state: 'playing', position: 45, volume: 20, is_playing: true }
+    env.setFetch(async (req) => {
+      if (req.url.includes('/api/groups')) {
+        return jsonRes({
+          success: true,
+          data: [
+            {
+              id: 'g3',
+              name: 'Room',
+              members: [
+                { account_id: 'acc1', device_id: 'grp-primary-3' },
+                { account_id: 'acc1', device_id: 'grp-peer-3' },
+              ],
+            },
+          ],
+        })
+      }
+      if (req.url.includes('device_id=grp-primary-3')) {
+        return jsonRes({
+          success: true,
+          data: { state: 'stopped', position: 0, volume: 20, is_playing: false },
+        })
+      }
+      if (req.url.includes('device_id=grp-peer-3')) {
+        return jsonRes({ success: true, data: peerState })
+      }
+      if (req.url.includes('/cast/stream-url')) {
+        return jsonRes({ url: 'http://example.invalid/stream/2' })
+      }
+      return jsonRes({ success: true })
+    })
+
+    await store.castHooks.play(store.queue[0], 0)
+    await flush()
+    env.advance(10_000)
+    await env.tickPoll()
+    assert.equal(store.currentIndex, 0)
+    assert.equal(env.pbIcon.textContent, 'pause')
+    assert.equal(store.castPosition, 45)
+
+    // 全部可达成员均报告 stopped 后才切下一首
+    peerState = { state: 'stopped', position: 0, volume: 20, is_playing: false }
+    env.advance(2000)
+    await env.tickPoll()
+    assert.equal(store.currentIndex, 1)
+
+    await disconnectCast()
+  } finally {
+    await store.castHooks?.stop?.()
+    Date.now = origDateNow
+  }
+})
+
+test('停止按钮经 stopPlay 在投放态下即使显示 paused 也发送 /mina/stop', async () => {
+  const env = createEnv()
+  const { store } = await import('../static/js/state.js')
+  const { initCast } = await import('../static/js/cast.js')
+  const { stopPlay } = await import('../static/js/player.js')
+  try {
+    setupBase(env, store)
+    connectStore(store)
+    env.storage.set(
+      'gmd-cast-state',
+      JSON.stringify({
+        v: 1,
+        connected: true,
+        accountId: 'acc1',
+        deviceId: 'stop-dev-1',
+        deviceName: 'Speaker',
+      }),
+    )
+    env.setFetch(async (req) => {
+      if (req.url.includes('/mina/status')) {
+        return jsonRes({
+          success: true,
+          data: { state: 'paused', position: 1, volume: 20, is_playing: false },
+        })
+      }
+      return jsonRes({ success: true })
+    })
+
+    initCast()
+    await flush()
+    assert.equal(env.elements.get('pbStopBtn').style.display, '')
+    assert.equal(env.pbIcon.textContent, 'play_arrow')
+
+    stopPlay()
+    await flush()
+    assert.equal(env.countCalls('/mina/stop'), 1)
+    assert.equal(env.pbIcon.textContent, 'play_arrow')
+    assert.equal(env.elements.get('pbTitle').textContent, '暂无播放')
+  } finally {
+    Date.now = origDateNow
+  }
+})
+
+test('/api/groups 失败或未匹配分组时优雅退化为单设备轮询', async () => {
+  const env = createEnv()
+  const { store } = await import('../static/js/state.js')
+  const { initCast, disconnectCast } = await import('../static/js/cast.js')
+  try {
+    setupBase(env, store)
+    initCast()
+    store.cast = {
+      connected: true,
+      accountId: 'acc1',
+      deviceId: 'solo-dev-1',
+      deviceName: 'Solo',
+    }
+    env.setFetch(async (req) => {
+      if (req.url.includes('/api/groups')) {
+        return jsonRes({ success: false, error: 'not found' }, 404)
+      }
+      if (req.url.includes('/mina/status')) {
+        return jsonRes({
+          success: true,
+          data: { state: 'paused', position: 12, volume: 30, is_playing: false },
+        })
+      }
+      if (req.url.includes('/cast/stream-url')) {
+        return jsonRes({ url: 'http://example.invalid/stream/1' })
+      }
+      return jsonRes({ success: true })
+    })
+
+    await store.castHooks.play(store.queue[0], 0)
+    await flush()
+    assert.equal(env.countCalls('/api/groups'), 1)
+    // 60s 缓存期内不再重复请求失败的 /api/groups；需跨过保护窗口和 6s 确认窗口才切为暂停
+    env.advance(20_000)
+    await env.tickPoll()
+    assert.equal(env.countCalls('/api/groups'), 1)
+    assert.equal(env.pbIcon.textContent, 'pause')
+    env.advance(6000)
+    await env.tickPoll()
+    assert.equal(env.countCalls('/api/groups'), 1)
+    assert.equal(env.pbIcon.textContent, 'play_arrow')
+    assert.equal(store.castPosition, 12)
 
     await disconnectCast()
   } finally {

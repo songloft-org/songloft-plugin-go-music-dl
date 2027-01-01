@@ -7,6 +7,7 @@ import {
   syncProgress,
   nextSong,
   togglePlay,
+  stopPlay,
   prevSong,
   startAudio,
   restoreLastPlayback,
@@ -146,6 +147,8 @@ function initPlayer() {
   })
 
   document.getElementById('pbPlayBtn').onclick = togglePlay
+  const pbStopBtn = document.getElementById('pbStopBtn')
+  if (pbStopBtn) pbStopBtn.onclick = stopPlay
   document.getElementById('fpPlayBtn').onclick = togglePlay
   document.getElementById('fpPrevBtn').onclick = prevSong
   document.getElementById('fpNextBtn').onclick = nextSong

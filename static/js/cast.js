@@ -23,6 +23,8 @@ import { readStoredJson, writeStoredJson, clearPlaybackState } from './persist.j
 
 const CAST_KEY = 'gmd-cast-state'
 const MIOT_BASE = '/api/v1/jsplugin/miot/mina'
+const MIOT_API_BASE = '/api/v1/jsplugin/miot/api'
+const GROUP_CACHE_TTL_MS = 60_000
 const POLL_MS = 1500 // miot /mina/status 底层有 5s 缓存 + 位置外推，1.5s 轮询即够
 // play-url 或 resume 下发后的保护窗口；期间忽略瞬态 paused/unknown/stopped，避免误判
 const PLAY_CONFIRM_MS = 8000
@@ -52,6 +54,11 @@ let playInFlightKey = ''
 let toggleInFlight = false
 let lastPlayKey = ''
 let lastPlayAt = 0
+let groupPeersCache = { key: '', fetchedAt: 0, peers: [] }
+
+function resetGroupCache() {
+  groupPeersCache = { key: '', fetchedAt: 0, peers: [] }
+}
 
 function castSongKey(song) {
   if (!song) return ''
@@ -103,17 +110,147 @@ async function miotPost(action, body) {
   }
 }
 
-// 查一次物理状态（含缓存 + 位置外推）；失败返回 null（按 miot 集成指南：保持轮询不销毁上下文）
-async function fetchStatusOnce() {
+async function fetchStatusFor(accountId, deviceId) {
   try {
     const q =
-      `account_id=${encodeURIComponent(store.cast.accountId)}` +
-      `&device_id=${encodeURIComponent(store.cast.deviceId)}`
+      `account_id=${encodeURIComponent(accountId)}` +
+      `&device_id=${encodeURIComponent(deviceId)}`
     const j = await hostPluginFetch(`${MIOT_BASE}/status?${q}`)
     return j && j.success ? j.data : null
   } catch {
     return null
   }
+}
+
+// 查一次主音箱物理状态（含缓存 + 位置外推）；失败返回 null（按 miot 集成指南：保持轮询不销毁上下文）
+function fetchStatusOnce() {
+  return fetchStatusFor(store.cast.accountId, store.cast.deviceId)
+}
+
+async function getGroupPeers(accountId, deviceId) {
+  const key = `${accountId}__${deviceId}`
+  const now = Date.now()
+  if (
+    groupPeersCache.key === key &&
+    groupPeersCache.fetchedAt > 0 &&
+    now - groupPeersCache.fetchedAt < GROUP_CACHE_TTL_MS
+  ) {
+    return groupPeersCache.peers
+  }
+  const peerMap = new Map()
+  try {
+    const j = await hostPluginFetch(`${MIOT_API_BASE}/groups`)
+    const groups = j && j.success && Array.isArray(j.data) ? j.data : []
+    for (const g of groups) {
+      const members = g && Array.isArray(g.members) ? g.members : []
+      const matched = members.some(
+        (m) => m && m.account_id === accountId && m.device_id === deviceId,
+      )
+      if (!matched) continue
+      for (const m of members) {
+        if (!m || !m.account_id || !m.device_id) continue
+        const mKey = `${m.account_id}__${m.device_id}`
+        if (mKey === key || peerMap.has(mKey)) continue
+        peerMap.set(mKey, { accountId: m.account_id, deviceId: m.device_id })
+      }
+    }
+  } catch {
+    // 分组接口不可用时退化为单设备轮询
+  }
+  const peers = [...peerMap.values()]
+  if (store.cast.accountId === accountId && store.cast.deviceId === deviceId) {
+    groupPeersCache = { key, fetchedAt: now, peers }
+  }
+  return peers
+}
+
+function fuseGroupStatuses(primary, peerResults) {
+  const samples = []
+  if (primary) samples.push(primary)
+  for (const st of peerResults) {
+    if (st) samples.push(st)
+  }
+  if (!samples.length) return null
+
+  const numPos = (d) =>
+    d && d.position != null && Number.isFinite(Number(d.position))
+      ? Number(d.position)
+      : null
+  const maxPosOf = (list) => {
+    let best = null
+    for (const d of list) {
+      const p = numPos(d)
+      if (p != null && (best == null || p > best)) best = p
+    }
+    return best
+  }
+
+  let volume = null
+  if (
+    primary &&
+    primary.volume != null &&
+    Number.isFinite(Number(primary.volume))
+  ) {
+    volume = Number(primary.volume)
+  } else {
+    for (const d of samples) {
+      if (d.volume != null && Number.isFinite(Number(d.volume))) {
+        volume = Number(d.volume)
+        break
+      }
+    }
+  }
+
+  const playing = samples.filter((d) => d.state === 'playing')
+  const paused = samples.filter((d) => d.state === 'paused')
+  const allStopped = samples.every((d) => d.state === 'stopped')
+
+  let state = 'unknown'
+  let position = null
+  if (playing.length) {
+    state = 'playing'
+    position = maxPosOf(playing)
+  } else if (paused.length) {
+    state = 'paused'
+    position = maxPosOf(paused)
+  } else if (allStopped) {
+    state = 'stopped'
+    position = maxPosOf(samples)
+  } else {
+    position = maxPosOf(samples)
+  }
+
+  const out = { state, is_playing: state === 'playing' }
+  if (position != null) out.position = position
+  if (volume != null) out.volume = volume
+  return out
+}
+
+// 优先查主音箱；仅当主音箱未报告 playing 且属于音箱组时，再补查同组成员并融合状态
+async function fetchFusedStatus() {
+  const { accountId, deviceId } = store.cast
+  const primary = await fetchStatusFor(accountId, deviceId)
+  if (primary && primary.state === 'playing') return primary
+  if (
+    !store.cast.connected ||
+    store.cast.accountId !== accountId ||
+    store.cast.deviceId !== deviceId
+  ) {
+    return primary
+  }
+  const peers = await getGroupPeers(accountId, deviceId)
+  if (!peers.length) return primary
+  if (
+    !store.cast.connected ||
+    store.cast.accountId !== accountId ||
+    store.cast.deviceId !== deviceId
+  ) {
+    return primary
+  }
+  const peerResults = await Promise.all(
+    peers.map((p) => fetchStatusFor(p.accountId, p.deviceId)),
+  )
+  return fuseGroupStatuses(primary, peerResults)
 }
 
 // ---------- 设备列表 ----------
@@ -197,6 +334,7 @@ export async function loadCastDevices() {
 async function connectDevice(dev) {
   playSeq++
   playInFlightKey = ''
+  resetGroupCache()
   cast.playing = false
   cast.awaitingPlay = false
   cast.playDispatched = false
@@ -233,7 +371,7 @@ export async function disconnectCast() {
   playInFlightKey = ''
   const song = store.queue[store.currentIndex]
   const wasPlaying = cast.playing
-  const st = await fetchStatusOnce() // 必须在 stop 之前取：stop 会把设备位置清零
+  const st = await fetchFusedStatus() // 必须在 stop 之前取：stop 会把设备位置清零
   const pos = st && Number(st.position) > 0 ? Number(st.position) : 0
   const wasActive =
     wasPlaying || (st && (st.state === 'playing' || st.state === 'paused'))
@@ -242,6 +380,7 @@ export async function disconnectCast() {
     account_id: store.cast.accountId,
     device_id: store.cast.deviceId,
   })
+  resetGroupCache()
   cast.playing = false
   cast.awaitingPlay = false
   cast.playDispatched = false
@@ -388,7 +527,7 @@ async function castToggle() {
       return
     }
     const seq = playSeq
-    const st = await fetchStatusOnce()
+    const st = await fetchFusedStatus()
     if (seq !== playSeq || !store.cast.connected) return
     if (st && st.state === 'playing') {
       const now = Date.now()
@@ -595,7 +734,7 @@ async function pollOnce() {
   pollInFlight = true
   const seq = playSeq
   try {
-    const st = await fetchStatusOnce()
+    const st = await fetchFusedStatus()
     if (!st || seq !== playSeq || !store.cast.connected) return
     const now = Date.now()
     if (st.volume != null) {
@@ -792,6 +931,8 @@ export function closeCastPanel() {
 function updateCastButton() {
   const btn = document.getElementById('castBtn')
   if (btn) btn.classList.toggle('cast-active', !!store.cast.connected)
+  const stopBtn = document.getElementById('pbStopBtn')
+  if (stopBtn) stopBtn.style.display = store.cast.connected ? '' : 'none'
   const discBtn = document.getElementById('castDisconnectBtn')
   if (discBtn)
     discBtn.style.display = store.cast.connected ? 'inline-block' : 'none'
