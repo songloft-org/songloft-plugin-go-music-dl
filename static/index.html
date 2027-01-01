@@ -322,7 +322,13 @@
         <header class="songs-overlay-bar">
             <button class="songs-back-btn" id="backToPlaylistsBtn">← 返回</button>
             <h1 id="mySongsTitle">歌单歌曲</h1>
-            <button class="songs-import-btn" id="importCollectionBtn">导入歌单</button>
+            <div class="songs-overlay-actions">
+                <button type="button" class="songs-sort-btn" id="togglePlaylistSortBtn" aria-pressed="false" aria-label="当前正序，点击切换为倒序" title="当前正序，点击切换为倒序">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
+                    <span>正序</span>
+                </button>
+                <button type="button" class="songs-import-btn" id="importCollectionBtn">导入歌单</button>
+            </div>
         </header>
         <div class="container" style="padding-bottom:150px;">
             <div id="mySongsSummary" style="display:none; padding:0 16px; margin-top:8px;"></div>

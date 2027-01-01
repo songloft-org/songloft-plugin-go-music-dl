@@ -48,6 +48,8 @@ import {
   loadUserPlaylists,
   backToPlaylists,
   importEntireCollection,
+  togglePlaylistSort,
+  updatePlaylistSortButton,
 } from './playlists.js'
 import {
   loadDiscoverRecommend,
@@ -326,6 +328,12 @@ document.addEventListener('DOMContentLoaded', () => {
   if (syncRunBtn) syncRunBtn.onclick = runSync
   const syncCloseBtn = document.getElementById('syncCloseBtn')
   if (syncCloseBtn) syncCloseBtn.onclick = closeSyncPanel
+  // 歌单详情页排序切换（正序 / 倒序，偏好持久化至 localStorage）
+  const sortToggleBtn = document.getElementById('togglePlaylistSortBtn')
+  if (sortToggleBtn) {
+    updatePlaylistSortButton()
+    sortToggleBtn.onclick = togglePlaylistSort
+  }
   // 歌单详情页「导入歌单」：整张歌单一次性批量导入（秒级，替代逐首串行）
   const importCollectionBtn = document.getElementById('importCollectionBtn')
   if (importCollectionBtn) importCollectionBtn.onclick = importEntireCollection
