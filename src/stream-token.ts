@@ -87,6 +87,63 @@ export function getStreamSecret(): Promise<string | null> {
 
 export class StreamTokenError extends Error {}
 
+/**
+ * Minimal extra keys read by go-music-dl/music-lib during /download resolution.
+ * Retains only fields required to resolve playback URLs so signed /stream/:token
+ * URLs stay well under the 1023-byte limit enforced by hardware speakers.
+ */
+const STREAM_EXTRA_KEYS: Record<string, readonly string[]> = {
+  netease: ['song_id', 'level', 'quality'],
+  qq: ['songmid', 'quality'],
+  kugou: ['hash', 'album_audio_id', 'audio_id', 'album_id', 'privilege', 'quality'],
+  kuwo: ['rid', 'quality'],
+  migu: ['copyright_id', 'song_id', 'album_id', 'content_id', 'resource_type', 'format_type', 'quality'],
+  fivesing: ['songid', 'songtype', 'quality'],
+  jamendo: ['track_id', 'quality'],
+  joox: ['songid', 'quality'],
+  qianqian: ['tsid', 'quality'],
+  soda: ['track_id', 'quality'],
+  bilibili: ['bvid', 'cid', 'quality'],
+  apple: ['quality'],
+}
+
+export interface StreamTokenSong {
+  id: string
+  source: string
+  extra?: Record<string, string | number | boolean>
+}
+
+/** 精简待签发的直链歌曲载荷：仅保留 /download 解析所需的最小字段集合。 */
+export function slimSongForStreamToken(song: {
+  id: string
+  source: string
+  extra?: Record<string, any>
+}): StreamTokenSong {
+  const id = String(song.id)
+  const source = String(song.source)
+  const out: StreamTokenSong = { id, source }
+  const rawExtra = song.extra && typeof song.extra === 'object' ? song.extra : undefined
+  if (!rawExtra) return out
+
+  const allow = STREAM_EXTRA_KEYS[source]
+  const keys = allow ? allow : Object.keys(rawExtra)
+  const slimExtra: Record<string, string | number | boolean> = {}
+  for (const key of keys) {
+    if (!Object.prototype.hasOwnProperty.call(rawExtra, key)) continue
+    const val = rawExtra[key]
+    if (val === undefined || val === null || val === '') continue
+    // kugou GetDownloadURL 在 extra.hash 缺省时回退到 song.id
+    if (source === 'kugou' && key === 'hash' && String(val) === id) continue
+    if (typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean') {
+      slimExtra[key] = val
+    }
+  }
+  if (Object.keys(slimExtra).length > 0) {
+    out.extra = slimExtra
+  }
+  return out
+}
+
 /** 生成 `body.sig` 形式的直链 token；now 可注入便于测试过期。
  *  密钥不可用时返回 null，调用方应放弃直链（走入库播放回退）。 */
 export async function encodeStreamToken(
