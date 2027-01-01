@@ -18,6 +18,53 @@ import {
 import { renderSong, scheduleInspect } from './songlist.js'
 import { importCollectionAsPlaylist } from './imports.js'
 import { API } from './api.js'
+import { readStoredJson, writeStoredJson, savePlaybackState } from './persist.js'
+import { highlightCurrentInList } from './player.js'
+
+export const PLAYLIST_SORT_KEY = 'gmd-playlist-sort'
+const PLAYLIST_SORT_VERSION = 1
+
+const SORT_ICON_ASC =
+  '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg>'
+const SORT_ICON_DESC =
+  '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M6 13l6 6 6-6"/></svg>'
+
+export function normalizePlaylistSortOrder(order) {
+  return order === 'desc' ? 'desc' : 'asc'
+}
+
+// 按指定顺序返回新的歌曲数组，保持入参原序不变，便于随时切回正序。
+export function sortPlaylistSongs(songs, order = 'asc') {
+  if (!Array.isArray(songs)) return []
+  return normalizePlaylistSortOrder(order) === 'desc'
+    ? [...songs].reverse()
+    : [...songs]
+}
+
+export function readPlaylistSortOrder() {
+  const saved = readStoredJson(PLAYLIST_SORT_KEY)
+  return normalizePlaylistSortOrder(saved && saved.order)
+}
+
+export function writePlaylistSortOrder(order) {
+  const normalized = normalizePlaylistSortOrder(order)
+  writeStoredJson(PLAYLIST_SORT_KEY, { v: PLAYLIST_SORT_VERSION, order: normalized })
+  return normalized
+}
+
+export function updatePlaylistSortButton(order = readPlaylistSortOrder()) {
+  const btn = document.getElementById('togglePlaylistSortBtn')
+  if (!btn) return
+  const normalized = normalizePlaylistSortOrder(order)
+  const isDesc = normalized === 'desc'
+  const label = isDesc ? '倒序' : '正序'
+  const title = isDesc ? '当前倒序，点击切换为正序' : '当前正序，点击切换为倒序'
+  btn.innerHTML = `${isDesc ? SORT_ICON_DESC : SORT_ICON_ASC}<span>${label}</span>`
+  btn.classList.toggle('is-desc', isDesc)
+  btn.setAttribute('aria-pressed', isDesc ? 'true' : 'false')
+  btn.setAttribute('aria-label', title)
+  btn.title = title
+}
 
 // 解析 /music/user_playlists 返回的 HTML：
 // 优先读卡片内「导入本地」按钮的 data-external-id / data-source（显式属性，无 & 转义问题）；
@@ -307,19 +354,72 @@ export async function loadUserPlaylists() {
 // endpoint: 'playlist' | 'album'（go-music-dl 两接口同参：id/source）。
 // showImport: 是否开放逐首「导入到库」。为保持一致性，搜索单曲、专辑详情、歌单详情均开放。
 // 来源可能是「我的歌单」页或「搜索」页，返回时需回到对应视图（见 backToPlaylists）。
-// 当前歌单/专辑详情上下文，供翻页按钮复用（翻页时不再依赖参数层层传递）
+// 当前歌单/专辑详情上下文，供翻页与排序切换复用（songs 始终保存原始顺序）
 let currentCollection = null
+
+function renderCollectionSongs(sourceSongs, opts = {}) {
+  const listEl = document.getElementById('mySongsList')
+  if (!listEl) return []
+  const order = readPlaylistSortOrder()
+  const displayed = sortPlaylistSongs(sourceSongs, order)
+  const { preserveCurrentIndex = false, ...renderOpts } = opts
+  if (currentCollection) {
+    currentCollection.songs = sourceSongs
+    currentCollection.renderOpts = renderOpts
+  }
+  updatePlaylistSortButton(order)
+  if (preserveCurrentIndex) {
+    const prevSong = store.currentIndex >= 0 ? store.queue[store.currentIndex] : null
+    const prevWasSameCollection =
+      prevSong &&
+      store.queue.length === sourceSongs.length &&
+      sourceSongs.includes(prevSong)
+    store.queue = displayed
+    if (prevWasSameCollection) {
+      const nextIdx = displayed.indexOf(prevSong)
+      if (nextIdx >= 0) {
+        store.currentIndex = nextIdx
+        savePlaybackState()
+      }
+    }
+  } else {
+    store.queue = displayed
+  }
+  listEl.innerHTML = ''
+  displayed.forEach((s, i) => listEl.appendChild(renderSong(s, i, renderOpts)))
+  if (preserveCurrentIndex) highlightCurrentInList()
+  scheduleInspect(listEl)
+  return displayed
+}
+
+export function togglePlaylistSort() {
+  const nextOrder = readPlaylistSortOrder() === 'desc' ? 'asc' : 'desc'
+  writePlaylistSortOrder(nextOrder)
+  updatePlaylistSortButton(nextOrder)
+  if (
+    currentCollection &&
+    Array.isArray(currentCollection.songs) &&
+    currentCollection.songs.length
+  ) {
+    renderCollectionSongs(currentCollection.songs, {
+      ...(currentCollection.renderOpts || { showImport: true }),
+      preserveCurrentIndex: true,
+    })
+  }
+  return nextOrder
+}
 
 export async function openCollection(pl, endpoint, showImport, page = 1) {
   if (store.swappedSongs) store.swappedSongs.clear()
   store.songsBackToMyList = !!document
     .getElementById('tab-mylist')
     .classList.contains('active')
-  currentCollection = { pl, endpoint, showImport }
+  currentCollection = { pl, endpoint, showImport, songs: [], renderOpts: { showImport } }
   document.getElementById('myPlaylistView').style.display = 'none'
   document.getElementById('mySongsView').style.display = 'block'
   document.getElementById('mySongsTitle').textContent =
     pl.title || (endpoint === 'album' ? '专辑歌曲' : '歌单歌曲')
+  updatePlaylistSortButton(readPlaylistSortOrder())
   const listEl = document.getElementById('mySongsList')
   hideCollectionPager()
   hideCollectionHeader()
@@ -338,10 +438,7 @@ export async function openCollection(pl, endpoint, showImport, page = 1) {
         listEl.innerHTML = `<div class="empty-state">该${endpoint === 'album' ? '专辑' : '歌单'}暂无歌曲</div>`
         return
       }
-      store.queue = songs
-      listEl.innerHTML = ''
-      songs.forEach((s, i) => listEl.appendChild(renderSong(s, i, { showImport })))
-      scheduleInspect(listEl)
+      renderCollectionSongs(songs, { showImport })
     } catch (e) {
       listEl.innerHTML = `<div class="empty-state">加载失败: ${escapeHtml(e.message)}</div>`
     }
@@ -366,11 +463,8 @@ export async function openCollection(pl, endpoint, showImport, page = 1) {
       listEl.innerHTML = `<div class="empty-state">该${endpoint === 'album' ? '专辑' : '歌单'}暂无歌曲</div>`
       return
     }
-    store.queue = songs
-    listEl.innerHTML = ''
     const start = pagination ? pagination.pageStart : 1
-    songs.forEach((s, i) => listEl.appendChild(renderSong(s, i, { showImport, startIndex: start })))
-    scheduleInspect(listEl)
+    renderCollectionSongs(songs, { showImport, startIndex: start })
     renderCollectionPagination(pagination)
     // 翻页后滚动回列表顶部，避免停留在上一页底部
     if (page > 1) listEl.scrollIntoView({ behavior: 'smooth', block: 'start' })
@@ -500,10 +594,11 @@ export function openSongsView(title, songs) {
     .getElementById('tab-mylist')
     .classList.contains('active')
   const pl = { title, songs: songs || [], id: '', source: '' }
-  currentCollection = { pl, endpoint: 'all_songs', showImport: true }
+  currentCollection = { pl, endpoint: 'all_songs', showImport: true, songs: [], renderOpts: { showImport: true } }
   document.getElementById('myPlaylistView').style.display = 'none'
   document.getElementById('mySongsView').style.display = 'block'
   document.getElementById('mySongsTitle').textContent = title || '歌曲列表'
+  updatePlaylistSortButton(readPlaylistSortOrder())
   const listEl = document.getElementById('mySongsList')
   hideCollectionPager()
   hideCollectionHeader()
@@ -512,9 +607,7 @@ export function openSongsView(title, songs) {
     listEl.innerHTML = '<div class="empty-state">暂无歌曲</div>'
     return
   }
-  store.queue = songs
-  songs.forEach((s, i) => listEl.appendChild(renderSong(s, i, { showImport: true })))
-  scheduleInspect(listEl)
+  renderCollectionSongs(songs, { showImport: true })
 }
 
 export function backToPlaylists() {

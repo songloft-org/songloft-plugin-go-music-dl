@@ -3285,6 +3285,8 @@ html.embed .gmd-miniplayer { left: 0; }
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+    flex: 1;
+    min-width: 0;
 }
 .songs-back-btn {
     font-family: inherit;
@@ -3304,7 +3306,15 @@ html.embed .gmd-miniplayer { left: 0; }
 .songs-back-btn:hover { background: rgba(0,0,0,.06); }
 .songs-back-btn:active { background: rgba(0,0,0,.12); }
 
-/* 歌单详情页「导入歌单」按钮：顶栏右侧，与返回按钮同高、主色描边风格 */
+/* 歌单详情页顶栏操作区：排序切换 + 导入歌单，与返回按钮同高 */
+.songs-overlay-actions {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+}
+.songs-sort-btn,
 .songs-import-btn {
     font-family: inherit;
     font-size: 14px;
@@ -3313,19 +3323,28 @@ html.embed .gmd-miniplayer { left: 0; }
     background: transparent;
     border: 1.5px solid var(--md-outline-variant, #e0e0e0);
     border-radius: 999px;
-    padding: 7px 16px;
+    padding: 7px 14px;
     cursor: pointer;
     flex-shrink: 0;
-    margin-left: auto;
     display: inline-flex;
     align-items: center;
     gap: 4px;
     transition: background .15s, border-color .15s;
 }
+.songs-sort-btn {
+    padding: 7px 12px;
+    font-size: 13px;
+}
+.songs-sort-btn.is-desc {
+    background: var(--md-primary-container, #eef0ff);
+    border-color: var(--md-primary, #6366f1);
+}
+.songs-sort-btn:hover:not(:disabled),
 .songs-import-btn:hover:not(:disabled) {
     background: var(--md-primary-container, #eef0ff);
     border-color: var(--md-primary, #6366f1);
 }
+.songs-sort-btn:disabled,
 .songs-import-btn:disabled { opacity: .5; cursor: not-allowed; }
 
 /* 搜索分页：摘要 + 翻页条，对齐 go-music-dl 网页端 */

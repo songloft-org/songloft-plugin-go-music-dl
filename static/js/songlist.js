@@ -67,7 +67,9 @@ export async function switchUntilPlayable(card, song, validByKey) {
     )
     const alt = await switchSource(lastAttempted, { current })
     if (!(alt && typeof alt === 'object')) break // 无更多可播源或网络错误
+    if (card.isConnected === false) return
     const { valid: ok, bitrate } = await inspectSong(alt)
+    if (card.isConnected === false) return
     if (ok === true) {
       applySwitchedSong(card, alt)
       validByKey.set(songKey(song), true)
@@ -101,11 +103,13 @@ export async function switchUntilPlayable(card, song, validByKey) {
 }
 
 export async function inspectCard(card, validByKey) {
+  if (!card || card.isConnected === false) return
   const d = cardData.get(card)
   if (!d) return
   const song = d.song
   setSongStatus(card, 'checking', '检测中…')
   const { valid, bitrate } = await inspectSong(song)
+  if (card.isConnected === false) return
   if (valid === null) {
     setSongStatus(card, 'pending', '检测失败')
     return
